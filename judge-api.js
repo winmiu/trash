@@ -59,7 +59,7 @@ export function customKey(ctx, address, value) {
     return record?.address === address ? record.value : '';
 }
 
-export async function customJudge(ctx, settings, messages, signal) {
+export async function customJudge(ctx, settings, messages, signal, maxTokens = JUDGE_TOKEN_LIMIT) {
     const address = normalizeAddress(settings.judgeAddress);
     const model = String(settings.judgeModel ?? '').trim();
     if (!model) throw new JudgeConfigError('请填写独立 API 的模型名');
@@ -68,7 +68,7 @@ export async function customJudge(ctx, settings, messages, signal) {
     const response = await fetch('/api/backends/chat-completions/generate',{
         method:'POST', headers:ctx.getRequestHeaders(), signal, redirect:'error',
         body:JSON.stringify({chat_completion_source:'openai', reverse_proxy:address,
-            proxy_password:customKey(ctx,address), model, messages, stream:false, [tokenField]:JUDGE_TOKEN_LIMIT}),
+            proxy_password:customKey(ctx,address), model, messages, stream:false, [tokenField]:maxTokens}),
     });
     if (!response.ok) throw new JudgeConfigError('独立 API 返回 HTTP ' + response.status);
     let data;
@@ -79,7 +79,7 @@ export async function customJudge(ctx, settings, messages, signal) {
     return judgeText(choice?.message?.content ?? choice?.text);
 }
 
-export async function mainJudge(ctx, messages, signal) {
+export async function mainJudge(ctx, messages, signal, maxTokens = JUDGE_TOKEN_LIMIT) {
     if (ctx.mainApi === 'openai') {
         // Use the host's current model, provider, credentials and transformations, with our own cancellation signal.
         const {sendOpenAIRequest} = await import(new URL('scripts/openai.js', document.baseURI).href);
@@ -88,7 +88,7 @@ export async function mainJudge(ctx, messages, signal) {
         function limit(data) {
             if (data.type !== 'quiet' || data.messages !== messages) return;
             const key = 'max_completion_tokens' in data ? 'max_completion_tokens' : 'max_tokens';
-            data[key] = JUDGE_TOKEN_LIMIT;
+            data[key] = maxTokens;
         }
         if (event) ctx.eventSource.on(event,limit);
         try {
@@ -104,6 +104,6 @@ export async function mainJudge(ctx, messages, signal) {
         cancel = () => reject(new Error('cancelled'));
         signal.addEventListener('abort',cancel,{once:true});
     });
-    try { return await Promise.race([stopped, ctx.generateRaw({prompt:messages, trimNames:false, signal})]); }
+    try { return await Promise.race([stopped, ctx.generateRaw({prompt:messages, trimNames:false, signal, responseLength:maxTokens})]); }
     finally { signal.removeEventListener('abort',cancel); }
 }

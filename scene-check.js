@@ -2,22 +2,36 @@ import { COMBAT_PROFILES, DIFFICULTY, actionOdds, combatOdds } from './engine.js
 
 const RELATIVE = { '明显劣势':15, '劣势':35, '相当':50, '优势':65, '明显优势':85 };
 const WORLDS = { urban:'现实', neutral:'一般', strict:'严格阶位' };
+export const DEFAULT_DICE = 10;
+export const MAX_DICE = 20;
+export function floorDice(turn) {
+    // An existing single-die floor keeps its original draw and confirmed outcome.
+    return turn.dice ?? [turn.die];
+}
 export function compareRoll(die, chance) {
     return 'd100=' + die + '，成功阈值 ' + chance + '%，' + die + (die <= chance ? ' ≤ ' : ' > ') + chance + '，' + (die <= chance ? '成功' : '失败') + '。';
 }
 
+function savedCheck(line) {
+    if (typeof line !== 'string' || !/^(行动|交锋) · /.test(line)) return null;
+    const m = /d100=(\d{1,3})(?:，成功阈值 | \/ 阈值 )(\d{1,3})%，(?:\d+ [≤>] \d+，)?(成功|失败)。$/.exec(line);
+    if (!m) return null;
+    const die = Number(m[1]), chance = Number(m[2]);
+    if (die < 1 || die > 100 || chance > 100 || (m[3] === '成功') !== (die <= chance)) return null;
+    const fact = line.slice(5, m.index).replace(/。[^。]*。$/u, '').replace(/。$/, '');
+    const goal = fact.split(/／|[，,]\s*依据[：:]/u)[0].replace(/^目标[：:]\s*/u, '').trim();
+    return {kind:line.slice(0,2), goal:goal || fact, die, chance, outcome:m[3]};
+}
+
 export function auditText(verdict) {
-    for (const line of verdict ?? []) {
-        if (typeof line !== 'string' || !/^(行动|交锋) · /.test(line)) continue;
-        // v2.0 and v2.1 stored the same verified calculation using a slash separator.
-        const m = /d100=(\d{1,3})(?:，成功阈值 | \/ 阈值 )(\d{1,3})%，(?:\d+ [≤>] \d+，)?(成功|失败)。$/.exec(line);
-        if (!m) continue;
-        const die = Number(m[1]), chance = Number(m[2]);
-        if (die >= 1 && die <= 100 && chance <= 100 && (m[3] === '成功') === (die <= chance)) {
-            return line.slice(0,2) + ' · ' + compareRoll(die,chance);
-        }
-    }
-    return '';
+    return (verdict ?? []).map(savedCheck).filter(Boolean)
+        .map(c => c.kind + ' · ' + compareRoll(c.die,c.chance)).join('\n');
+}
+
+export function briefVerdict(line) {
+    const c = savedCheck(line);
+    if (!c) return line;
+    return c.kind + '·' + c.goal + ' ' + c.die + '/' + c.chance + ' ' + c.outcome;
 }
 
 export function checkVerdict(fields, die, resolveLocally = false) {
@@ -46,8 +60,8 @@ export function checkVerdict(fields, die, resolveLocally = false) {
     return (combat ? '交锋' : '行动') + ' · ' + fact + '。' + conditions + '，' + state + '（' + (modifier > 0 ? '+' : '') + modifier + '）。' + compareRoll(die,chance);
 }
 
-export function checkInstructions(die) {
+export function checkInstructions(dice) {
     const entries = Object.values(DIFFICULTY);
-    return 'd100=' + die + '。行：' + entries.map(d=>d.name).join('/') + '基值' + entries.map(d=>d.base).join('/') +
-        '；战：明显劣势/劣势/相当/优势/明显优势基值15/35/50/65/85，每多1人按现实/一般/严格阶位扣17/13/19，最多扣75。行、战均加临场不利/中性/有利=-15/0/+15；交锋3/5/10/50人起封顶40/22/7/1。最后限1～99%，客观不可能固定0%。骰≤阈值成功，否则失败。';
+    return 'd100=' + dice + '。行：' + entries.map(d=>d.name).join('/') + '基值' + entries.map(d=>d.base).join('/') +
+        '。战：明显劣势/劣势/相当/优势/明显优势=15/35/50/65/85；每多一敌按现实/一般/严格阶位扣17/13/19，最多扣75；敌3/5/10/50人起封顶40/22/7/1。临场不利/中性/有利加-15/0/15（先加再封顶），限1～99，客观不可能为0。骰≤阈值成。';
 }

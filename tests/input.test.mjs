@@ -64,18 +64,19 @@ test('legacy and fresh installations only inject into the host request', async (
             const input = hostReply('normal');
             assert.equal(input.length,1);
             assert.match(input[0],/d100=\d+/);
-            for (const rule of ['闲聊/既定事实略过', '任务门槛', '无数值用已知表现', '自然转场', 'NPC选择', '加倍/减半/排除']) {
+            for (const rule of ['闲聊/既定事实略过', '行看任务', '无数值用已知表现', '自然转场', 'NPC选择', '加倍/减半/排除']) {
                 assert.ok(input[0].includes(rule), rule);
             }
-            assert.match(input[0],/挽回须等玩家下一条消息再判/);
-            assert.match(input[0],/正文用剧情体现成败，不展示骰点、阈值或判定行/);
+            assert.match(input[0],/挽回等下条玩家消息/);
+            assert.match(input[0],/正文隐藏检定/);
             assert.doesNotMatch(input[0],/OLD-CONSEQUENCE|stakes|大败|大成|致命|失败可带来/);
             assert.equal(requests.length,1);
             assert.deepEqual(ctx.extensionPrompts,{});
             assert.equal(events.listenerCount('received'),1);
             const fixed = hostReply('regenerate');
-            assert.match(fixed[0],/本楼裁定[\s\S]*目标：修好计分器[\s\S]*阈值 50%[\s\S]*挽回须等玩家下一条消息再判/);
-            assert.match(fixed[0],/正文用剧情体现成败，不展示骰点、阈值或判定行/);
+            assert.match(fixed[0],/本楼裁定[\s\S]*修好计分器 \d+\/50[\s\S]*挽回等下条玩家消息/);
+            assert.match(fixed[0],/正文隐藏检定/);
+            assert.doesNotMatch(fixed[0],/玩家有工具|d100=/);
             assert.doesNotMatch(fixed[0],/候选顺序|<!--FD/);
             ctx.chat.splice(1); // delete the replies and reload the stored player message
             ctx.chat = JSON.parse(JSON.stringify(ctx.chat));
@@ -134,6 +135,33 @@ test('a dedicated API uses only credentials for its current endpoint and account
         assert.doesNotMatch(JSON.stringify(ctx.extensionSettings),/fixture-one/);
         customKey(ctx,address,''); assert.equal(customKey(ctx,address),'');
     } finally {globalThis.fetch=original;}
+});
+
+test('reloaded legacy floors retain one die and a persisted limit only affects a new floor', async () => {
+    const empty={items:[],order:[]};
+    const old={die:73,events:empty,reactions:empty,revision:1,token:'old'};
+    const cfg={diceLimit:15,enabledChats:{[key]:true}};
+    const ctx={chatId:'one',characterId:0,characters:[{avatar:'card.png'}],
+        chat:[{is_user:true,mes:'旧楼',extra:{fairDiceFloorV2:old}}],extensionSettings:{fair_dice_winmiu_v1:cfg},
+        extensionPrompts:{},eventTypes:{},eventSource:new EventEmitter(),setExtensionPrompt(id,value){this.extensionPrompts[id]={value};}};
+    const url=new URL(entry);url.searchParams.set('case','legacy-floor');
+    globalThis.document=Object.assign(new EventTarget(),{readyState:'loading',scripts:[{src:url.href}]});
+    globalThis.SillyTavern={getContext:()=>ctx};
+    await import(url.href);
+    const run=type=>globalThis[manifest.generate_interceptor]([],8192,()=>assert.fail('unexpected abort'),type);
+    await run('regenerate');
+    assert.match(ctx.extensionPrompts[slot].value,/d100=73。/);
+    ctx.chat.push({is_user:true,mes:'新楼'});
+    await run('normal');
+    const next=ctx.chat.at(-1).extra.fairDiceFloorV2;
+    assert.equal(next.dice.length,15);
+    assert.ok(next.dice.every(d=>Number.isInteger(d) && d>=1 && d<=100));
+    cfg.diceLimit=1;
+    await run('continue');
+    assert.ok(ctx.extensionPrompts[slot].value.includes('d100='+next.dice.join(',')));
+    ctx.chat.pop();
+    await run('regenerate');
+    assert.match(ctx.extensionPrompts[slot].value,/d100=73。/);
 });
 
 test('follow-main uses the current text API and discards a result after cancellation', async () => {
@@ -261,7 +289,7 @@ test('independent profile receives only scene material, returns conditions, and 
             assert.equal(id,profileId); assert.equal(options.includePreset,false); assert.equal(limit,1024);
             assert.match(messages[1].content,/维修工/); assert.match(messages[1].content,/计分器/);
             assert.doesNotMatch(messages[0].content,/d100=|<!--FD/);
-            assert.match(messages[0].content,/目标：动作及对象，依据：事实/);
+            assert.match(messages[0].content,/目标／依据/);
             calls++; return {content:'行|一般|有利|*|目标：修好计分器，依据：角色有维修经验'};
         },
     };
@@ -275,7 +303,8 @@ test('independent profile receives only scene material, returns conditions, and 
         events.emit('assembled',data,true);
         assert.equal(data.prompt.length,2);
         events.emit('assembled',data,false);
-        assert.equal(data.prompt.length,1); assert.match(data.prompt[0].content,/故事预设[\s\S]*目标：修好计分器[\s\S]*维修经验[\s\S]*阈值 65%[\s\S]*挽回须等玩家下一条消息再判/);
+        assert.equal(data.prompt.length,1); assert.match(data.prompt[0].content,/故事预设[\s\S]*修好计分器 \d+\/65[\s\S]*挽回等下条玩家消息/);
+        assert.doesNotMatch(data.prompt[0].content,/维修经验/);
         assert.doesNotMatch(data.prompt[0].content,/\[fd:|<!--FD-|名次/);
         events.emit('outgoing',{type,messages:data.prompt});
         assert.match(JSON.stringify(cfg.runLogs[key][0]),/发往接口的正文请求中核对到/);

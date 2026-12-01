@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { actionOdds, DIFFICULTY } from '../engine.js';
 import { auditText, checkInstructions } from '../scene-check.js';
-import { confirmVerdict, disputedCheck, readRecord, storyPool, storyPrompt } from '../story-turn.js';
+import { confirmVerdict, disputedCheck, readRecord, storyPool, storyPrompt, judgePrompt } from '../story-turn.js';
 
 test('action rule names, numerical base chances and boundary comparisons match the engine', () => {
     const turn={die:88};
@@ -49,6 +49,42 @@ test('only the completed current-floor marker is removed, including on continuat
     assert.equal(readRecord('<!--FD-abc 未完成\n正文<!-- other -->','abc'),null);
 });
 
+test('multiple checks consume only the ordered prefix in both modes; weighted choices and idle turns cost zero', () => {
+    const turn={die:18,dice:[18,86,97,74,5,33,42,98,60,71],
+        token:'f',events:storyPool([{name:'钟响',weight:1,enabled:true}], 'E',()=>0.4),reactions:{items:[],order:[]}};
+    const main='行|一般|中性|50%成|察觉脚步／走廊很静；事|0|E1|到了正点；战|一般|相当|中性|1|50%败|先碰到铃／双方同时伸手';
+    const judge=main.replace('50%成','*').replace('50%败','*').replace('|E1|','|*|');
+    const verdict=confirmVerdict(turn,main);
+    assert.deepEqual(confirmVerdict(turn,judge,true),verdict);
+    assert.match(auditText(verdict),/18 ≤ 50，成功[\s\S]*86 > 50，失败/);
+    const brief=storyPrompt({...turn,verdict});
+    assert.match(brief,/察觉脚步 18\/50 成功.*先碰到铃 86\/50 失败/);
+    assert.doesNotMatch(brief,/97|走廊很静|双方同时伸手/);
+    assert.doesNotMatch(judgePrompt(turn),/18,86|d100=/);
+    assert.match(judgePrompt(turn),/最多10骰/);
+    assert.equal(auditText(confirmVerdict(turn,'略|只是在问好')),'');
+    assert.equal(auditText(confirmVerdict(turn,'事|0|E1|到了正点')),'');
+    assert.equal(confirmVerdict(turn,main.replace('50%败','50%成')),null);
+    assert.match(disputedCheck(turn,main.replace('50%败','50%成')),/#2.*86 > 50/);
+    assert.equal(confirmVerdict({...turn,dice:[18]},main),null);
+    const full={...turn,dice:Array.from({length:15},(_,i)=>i+1),die:1};
+    const rows=full.dice.map((_,i)=>'行|一般|中性|50%成|动作'+(i+1)+'/现场依据');
+    assert.equal(confirmVerdict(full,rows.join('\n')).length,15);
+    assert.equal(confirmVerdict(full,[...rows,rows[0]].join('\n')),null);
+    const max={...full,dice:Array(20).fill(50)};
+    assert.equal(confirmVerdict(max,Array(20).fill(rows[0]).join('\n')).length,20);
+});
+
+test('unmet judge prerequisites skip the row and its die; subsequent checks still take the next unused die', () => {
+    const turn={die:81,dice:[81,10,95]};
+    const plan='行|一般|中性|*|辨清方向／光线暗；?1成:行|一般|中性|*|抄近路／路牌可见；?2成:行|一般|中性|*|提前抵达／路短；?1败:行|一般|中性|*|沿声音找路／听见铃声';
+    const verdict=confirmVerdict(turn,plan,true);
+    assert.equal(verdict.length,2);
+    assert.match(verdict[0],/81 > 50，失败/);
+    assert.match(verdict[1],/沿声音找路.*10 ≤ 50，成功/);
+    assert.equal(confirmVerdict(turn,plan.replace('?1成','?2成'),true),null);
+});
+
 test('action and combat bind the stated goal and both outcomes to the floor, leaving narration to the preset', () => {
     const pool = {items:[], order:[]};
     const target = '目标：把信交到对方手中，依据：对方就在面前';
@@ -60,16 +96,16 @@ test('action and combat bind the stated goal and both outcomes to the floor, lea
             assert.ok(verdict[0].includes(target));
             assert.match(verdict[0], die === 50 ? /50 ≤ 50，成功/ : /51 > 50，失败/);
             for (const prompt of [storyPrompt(turn), storyPrompt({...turn, verdict})]) {
-                for (const rule of ['本楼目标已达成', '不能换人或换方法达成同一目标', '不得以拦截、补救或反转抵消成败', '续写承接已写事实', '挽回须等玩家下一条消息再判', '篇幅、文风与格式均依主预设']) {
+                for (const rule of ['成功须达成', '失败不得变相达成', '同楼不得抵消', '续写沿用', '挽回等下条玩家消息', '篇幅、文风、格式与其余剧情依主预设']) {
                     assert.ok(prompt.includes(rule), rule);
                 }
             }
-            assert.ok(storyPrompt({...turn, verdict}).includes(target));
+            assert.ok(storyPrompt({...turn, verdict}).includes('把信交到对方手中'));
         }
     }
-    assert.match(storyPrompt({verdict:['行动 · 旧楼。d100=88 / 阈值 1%，失败。']}), /挽回须等玩家下一条消息再判/);
+    assert.match(storyPrompt({verdict:['行动 · 旧楼。d100=88 / 阈值 1%，失败。']}), /挽回等下条玩家消息/);
     for (const summary of ['本轮无需判定 · 正在寒暄。', '暂缓判定 · 来者身份不明。', '事件 · 正值交班。']) {
-        assert.doesNotMatch(storyPrompt({verdict:[summary]}), /同一目标|补救或反转/);
+        assert.doesNotMatch(storyPrompt({verdict:[summary]}), /成功须达成|同楼不得抵消/);
     }
 });
 

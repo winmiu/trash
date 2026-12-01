@@ -1,4 +1,5 @@
 import { rollD100 } from './engine.js';
+import { DEFAULT_DICE, MAX_DICE, floorDice } from './scene-check.js';
 import { beginRun } from './run-log.js';
 import { confirmVerdict, disputedCheck, readRecord, storyPool, storyPrompt } from './story-turn.js';
 import { placeInChat, presentIn } from './delivery.js';
@@ -96,6 +97,10 @@ function digits(v, fallback = 0) {
     const n = Number(v);
     return Number.isFinite(n) ? Math.min(200, Math.max(0, Math.round(n))) : fallback;
 }
+function diceLimit(value) {
+    const n = Number.parseInt(value, 10);
+    return Number.isFinite(n) ? Math.max(1, Math.min(MAX_DICE, n)) : DEFAULT_DICE;
+}
 function cleanText(v, max = 160) {
     return String(v ?? '').replace(/[\x00-\x1f\x7f<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
 }
@@ -124,6 +129,7 @@ function initSettings() {
     }
     if (cfg === normalizedReference) return cfg;
     normalizedReference = cfg;
+    cfg.diceLimit = diceLimit(cfg.diceLimit);
     if (typeof cfg.judgeEnabled !== 'boolean') cfg.judgeEnabled = Boolean(cfg.judgeProfileId);
     cfg.judgeRoute ??= cfg.judgeProfileId ? 'profile' : 'main';
     for (const name of ['enabledChats', 'chatProfiles', 'inputTurns']) {
@@ -233,16 +239,19 @@ function migratedCandidates(ctx, cfg, key, profile) {
     const roll = cfg.rolls?.[key];
     const legacyDie = (legacy?.round === round ? legacy?.checks?.die : null) ??
         (roll?.round === round ? roll?.bundle?.check?.roll : null);
-    if (Number.isInteger(legacyDie) && legacyDie >= 1 && legacyDie <= 100) return drawTurn(profile, legacyDie);
+    if (Number.isInteger(legacyDie) && legacyDie >= 1 && legacyDie <= 100) return drawTurn(profile, 1, legacyDie);
     return null;
 }
 
-function drawTurn(profile, die = rollD100(rand01)) {
-    return {die, events:storyPool(profile.events, 'E', rand01), reactions:storyPool(profile.reactions, 'N', rand01)};
+function drawTurn(profile, count, first = rollD100(rand01)) {
+    const dice = [first, ...Array.from({length:count - 1}, () => rollD100(rand01))];
+    return {die:first, dice, events:storyPool(profile.events, 'E', rand01), reactions:storyPool(profile.reactions, 'N', rand01)};
 }
 
 function validTurn(turn) {
     return Number.isInteger(turn?.die) && turn.die >= 1 && turn.die <= 100 &&
+        (turn.dice === undefined || (Array.isArray(turn.dice) && turn.dice[0] === turn.die && turn.dice.length <= MAX_DICE &&
+            turn.dice.every(d => Number.isInteger(d) && d >= 1 && d <= 100))) &&
         [turn.events, turn.reactions].every(pool => Array.isArray(pool?.order) && Array.isArray(pool?.items));
 }
 
@@ -265,7 +274,7 @@ function floorTurn(ctx, cfg, key, reroll = false) {
     if (validTurn(previous) && !reroll) return {turn:previous, label, source:'沿用本楼'};
     const profile = profileFor(cfg, key);
     const migrated = !reroll && migratedCandidates(ctx, cfg, key, profile);
-    const turn = migrated || drawTurn(profile);
+    const turn = migrated || drawTurn(profile, cfg.diceLimit);
     turn.token = Array.from({length:2}, () => Math.floor(rand01() * 4294967296).toString(16).padStart(8, '0')).join('');
     turn.revision = (Number(previous?.revision) || 0) + 1;
     owner[FLOOR_FIELD] = turn;
@@ -286,7 +295,7 @@ async function rerollFloor() {
     try {
         const {turn, label} = floorTurn(ctx, cfg, key, true);
         if (ctx.saveChat) await ctx.saveChat();
-        log(label + ' · 第 ' + turn.revision + ' 组 · d100=' + turn.die + '。下次生成采用这组骰点和候选。');
+        log(label + ' · 第 ' + turn.revision + ' 组 · d100=' + floorDice(turn).join(',') + '。下次生成按序取用。');
     } catch {
         log('未能保存本楼重掷，请检查当前聊天。', 'error');
     }
@@ -350,13 +359,22 @@ function receiveVerdict(id, type) {
     saveAudit(msg,pending.turn,verdict,disputed);
     if (verdict) {
         pending.turn.verdict = verdict;
-        for (const line of verdict) pending.log(line);
+        logDiceUsage(pending.turn, pending.log);
     } else {
         if (disputed) pending.log(disputed, 'notice');
         pending.log(item ? '裁定条件或成败未通过本机校验，保留正文和本楼骰点。' : '本次回复未附可识别的裁定，保留正文和本楼骰点。', 'notice');
     }
     ctx.saveMetadataDebounced?.();
     if (item) ctx.updateMessageBlock?.(id, msg);
+}
+
+function logDiceUsage(turn, log) {
+    const total = floorDice(turn).length;
+    let used = 0;
+    for (const line of turn.verdict) {
+        log(/^(行动|交锋) · /.test(line) ? '#' + (++used) + ' ' + line : line);
+    }
+    log('本楼已用 ' + used + '/' + total + ' 颗，未用 ' + (total - used) + ' 颗。');
 }
 
 // SillyTavern reads this one named prompt while assembling its own generation request.
@@ -421,11 +439,11 @@ globalThis.FairDiceIndependentInterceptor = async function (_chat, _contextSize,
         ctx.setExtensionPrompt(PROMPT_KEY, slot, IN_CHAT, EVENT_DEPTH, false, SYSTEM_ROLE,
             () => injectedChat === key && chatKey() === key && isEnabledHere());
         updateRerollButton();
-        log(label + ' · ' + source + '第 ' + turn.revision + ' 组 · d100=' + turn.die + '。');
+        log(label + ' · ' + source + '第 ' + turn.revision + ' 组 · d100=' + floorDice(turn).join(',') + '。');
         const reused = turn.verdict && !judged ? '沿用本楼已确认裁定。' : '';
         const requests = judgeCancelled ? '之前启动的裁判已取消。' : reused + '公平骰模型请求 ' + (judged ? 1 : 0) + ' 次。';
         log((turn.verdict ? '已准备本楼已确认裁定。' : '已准备同次裁定。') + prompt.length + ' 字符，' + requests, 'info', prompt);
-        if (turn.verdict) for (const line of turn.verdict) log(line);
+        if (turn.verdict) logDiceUsage(turn, log);
     } catch {
         finishPending();
         clearInjection();
@@ -610,6 +628,8 @@ function updateScope() {
     if (!root) return;
     const visible = launcherVisible(initSettings());
     root.querySelector('#fd-show-launcher').checked = visible;
+    const count = root.querySelector('#fd-dice-limit');
+    if (document.activeElement !== count) count.value = initSettings().diceLimit;
     if (entry) entry.button.hidden = !extensionActive || !visible;
     const key = chatKey();
     const toggle = root.querySelector('#fd-enabled');
@@ -680,6 +700,8 @@ function buildUI() {
           </div>
 
           <label class="fd-launcher-choice"><input id="fd-show-launcher" type="checkbox"> 显示 Miku 悬浮球</label>
+          <label class="fd-limit">每楼备骰上限 <input id="fd-dice-limit" type="number" min="1" max="${MAX_DICE}" step="1" inputmode="numeric" aria-describedby="fd-limit-help"></label>
+          <p class="fd-help" id="fd-limit-help">按需顺取，可一颗不用。修改从新楼或手动重掷起生效。</p>
           <details class="fd-drawer" id="fd-log"><summary>运行日志</summary><div class="fd-log-status"></div><button id="fd-reroll" class="fd-btn" type="button">重新摇骰子</button><p class="fd-help">只重掷本楼。可先删除 AI 回复，保留玩家消息，再重掷并生成。</p><div class="fd-log-list"></div></details>
 
           <details class="fd-drawer" id="fd-connection"><summary>独立裁判</summary>
@@ -703,12 +725,18 @@ function buildUI() {
           </details>
           <footer class="fd-foot">
             <small>借鉴名单 · <a href="https://github.com/khangdh0202/SillyTavern-DiceWeaver" target="_blank" rel="noopener noreferrer">DiceWeaver</a>、<a href="https://github.com/brucestarkallen/SillyTavern-Arbiter-Fight-and-Battle" target="_blank" rel="noopener noreferrer">SillyTavern Arbiter</a></small>
-            <small class="fd-signature"><span>v2.3.1</span> winmiu</small>
+            <small class="fd-signature"><span>v2.4.0</span> winmiu</small>
           </footer>
         </div>
       </details>`;
 
     entry = createFloatingEntry(root, updateScope);
+    root.querySelector('#fd-dice-limit').addEventListener('change', e => {
+        const cfg = initSettings();
+        cfg.diceLimit = e.target.value === '' ? cfg.diceLimit : diceLimit(e.target.value);
+        e.target.value = cfg.diceLimit;
+        persist();
+    });
     root.querySelector('#fd-show-launcher').addEventListener('change', e => {
         saveLauncherVisible(initSettings(), e.target.checked);
         persist();

@@ -1,4 +1,4 @@
-import { auditText } from './scene-check.js';
+import { auditText, floorDice } from './scene-check.js';
 
 const key = 'fairDiceAudit';
 
@@ -12,7 +12,7 @@ export function stringHash(s) {
 }
 
 export function saveAudit(message, turn, verdict, disputed = '') {
-    const text = verdict ? auditText(verdict) : disputed || '候选 d100=' + turn.die + '，成功阈值未确认。';
+    const text = verdict ? auditText(verdict) : disputed || '候选 d100=' + floorDice(turn).join(',') + '，成功阈值未确认。';
     message.extra ??= {};
     if (text) message.extra[key] = {text, body:stringHash(message.mes ?? '')};
     else delete message.extra[key];

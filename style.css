@@ -98,3 +98,5 @@
 #fd-settings-dialog .fd-shell { border: 0; }
 #fd-settings-dialog .fd-title { display: none; }
 #fair-dice-root .fd-launcher-choice { display: flex; align-items: center; gap: 6px; margin: 8px 2px; cursor: pointer; }
+#fair-dice-root .fd-limit { display: flex; align-items: center; gap: .7em; margin: 8px 2px 0; }
+#fair-dice-root .fd-limit input { width: 4.4em; text-align: center; }
