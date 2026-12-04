@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { EventEmitter } from 'node:events';
 import { readFile } from 'node:fs/promises';
-import { placeInChat, presentIn } from '../delivery.js';
+import { budgetSlot, placeInChat, placeInText, presentIn, presetSlot, requestTag } from '../delivery.js';
 import { judgeFloor } from '../profile-judge.js';
 import { customJudge, customKey, normalizeAddress, mainJudge } from '../judge-api.js';
 
@@ -259,12 +259,12 @@ test('a failed custom judge stops narration; retry keeps the floor and only send
 });
 
 test('the budgeted slot becomes one final instruction without changing preset or assistant prefill', () => {
-    const text='【公平骰】本楼交锋失败。', slot='[fd:abc]'+text+'[/fd:abc]';
+    const text='【公平骰】本楼交锋失败。', slot=budgetSlot(text);
     const prefill=Object.freeze({role:'assistant',content:'故事开场。'});
     const preset=Object.freeze({role:'system',content:'遵守正文格式。'});
     for (const budgeted of [[], [{role:'system',content:slot}], [{role:'system',content:'前文'+slot+'后文'}],
         [{role:'user',content:[{type:'image_url',image_url:{url:'fixture'}},{type:'text',text:slot}]}]]) {
-        const data=placeInChat([...budgeted,preset,prefill],text,'abc');
+        const {chat:data}=placeInChat([...budgeted,preset,prefill],text);
         assert.equal(data.at(-1),prefill);
         assert.equal(data.at(-2).content,'遵守正文格式。\n\n'+text);
         assert.equal(JSON.stringify(data).split(text).length-1,1);
@@ -300,13 +300,13 @@ test('independent profile receives only scene material, returns conditions, and 
     for (const type of ['normal','regenerate','swipe','continue']) {
         await globalThis[manifest.generate_interceptor]([],8192,()=>assert.fail('abort'),type);
         const data={prompt:[{role:'system',content:ctx.extensionPrompts[slot].value},{role:'system',content:'故事预设'}]};
-        events.emit('assembled',data,true);
+        events.emit('assembled',structuredClone(data),true);
         assert.equal(data.prompt.length,2);
         events.emit('assembled',data,false);
-        assert.equal(data.prompt.length,1); assert.match(data.prompt[0].content,/故事预设[\s\S]*修好计分器 \d+\/65[\s\S]*挽回等下条玩家消息/);
-        assert.doesNotMatch(data.prompt[0].content,/维修经验/);
-        assert.doesNotMatch(data.prompt[0].content,/\[fd:|<!--FD-|名次/);
-        events.emit('outgoing',{type,messages:data.prompt});
+        const payload={type,messages:data.prompt};
+        events.emit('outgoing',payload);
+        assert.equal(payload.messages.length,1); assert.match(payload.messages[0].content,/故事预设[\s\S]*修好计分器 \d+\/65[\s\S]*挽回等下条玩家消息/);
+        assert.doesNotMatch(payload.messages[0].content,/维修经验|\[fd-|<!--FD-|名次/);
         assert.match(JSON.stringify(cfg.runLogs[key][0]),/发往接口的正文请求中核对到/);
         events.emit('end');
     }
@@ -326,4 +326,75 @@ test('a custom judge profile cannot use an active Custom key at a different addr
         sendRequest:()=>assert.fail('wrong destination')},chatCompletionSettings:{custom_url:'https://main.invalid/v1'}};
     const empty={items:[],order:[]};
     await assert.rejects(judgeFloor(ctx,{judgeRoute:'profile',judgeProfileId:'x'},{events:empty,reactions:empty},new Set(),new AbortController().signal),/地址不同/);
+});
+
+test('one preset position survives across both judge modes, retries, and concurrent quiet requests', async () => {
+    for (const independent of [false,true]) {
+        const events=new EventEmitter();
+        const cfg={enabledChats:{[key]:true},judgeEnabled:independent,judgeRoute:'profile',judgeProfileId:'fixture',assessments:{old:1},queued:{old:1}};
+        let macro, calls=0;
+        const ctx={mainApi:'openai',chatId:'one',characterId:0,characters:[{avatar:'card.png'}],chat:[{is_user:true,mes:'我修表。'}],
+            extensionSettings:{fair_dice_winmiu_v1:cfg},extensionPrompts:{},eventSource:events,
+            eventTypes:{GENERATION_STARTED:'start',GENERATION_ENDED:'end',GENERATE_AFTER_DATA:'assemble',CHAT_COMPLETION_SETTINGS_READY:'out',MESSAGE_RECEIVED:'reply'},
+            registerMacro(name,fn){assert.equal(name,'fairdice');macro=fn;},
+            setExtensionPrompt(id,value){this.extensionPrompts[id]={value};},
+            ConnectionManagerRequestService:{getSupportedProfiles:()=>[{id:'fixture',mode:'cc',api:'openai'}],async sendRequest(){calls++;return {content:'行|一般|中性|*|目标：修表，依据：带了工具'};}}};
+        const url=new URL(entry);url.searchParams.set('macro',String(independent));
+        globalThis.document=Object.assign(new EventTarget(),{readyState:'loading',scripts:[{src:url.href}]});
+        globalThis.SillyTavern={getContext:()=>ctx}; await import(url.href);
+        const hook=globalThis[manifest.generate_interceptor];
+        const options=['normal','regenerate','continue','swipe'];
+        let floor;
+        for (const [i,type] of options.entries()) {
+            const transient=[{...ctx.chat[0]}];
+            events.emit('start',type,{},false);
+            const early=macro();
+            await hook(transient,8192,()=>assert.fail(),type);
+            const turn=ctx.chat[0].extra.fairDiceFloorV2;
+            assert.equal(floor??=turn,turn);
+            const input=cfg.runInputs[key][cfg.runLogs[key][0].inputId];
+            assert.ok(input.startsWith(independent?'【公平骰·本楼裁定】':'【公平骰】'));
+            const auto=ctx.extensionPrompts[slot].value, tagged=transient[0].mes;
+            assert.equal(ctx.chat[0].mes,'我修表。');
+            const usePreset=i!==1;
+            const prefix='判定前\n', suffix='\n继续写故事';
+            const anchor=usePreset?early:'';
+            assert.equal(macro(),early);
+            const image={type:'image_url',image_url:{url:'example'}};
+            const draft={prompt:[
+                {role:'system',content:auto},{role:'system',content:[image,{type:'text',text:prefix+anchor+suffix}]},
+                {role:'user',content:i===2?'截短历史':tagged},{role:'system',content:'末尾'+anchor},{role:'assistant',content:'开头'}]};
+            const quiet={prompt:[{role:'system',content:'摘要'+macro()+auto}]};
+            events.emit('start','quiet',{},false); await hook([],100,()=>assert.fail(),'quiet');
+            events.emit('assemble',quiet,false);
+            const other={messages:quiet.prompt,type:'quiet'};events.emit('out',other);
+            assert.deepEqual(other.messages,[{role:'system',content:'摘要'}]);
+            events.emit('end'); // untyped notification from background, before actual story sends
+            events.emit('assemble',draft,false);
+            const out={type,messages:draft.prompt};events.emit('out',out);
+            const parts=out.messages.flatMap(m=>typeof m.content==='string'?[m.content]:m.content.map(p=>p.text||''));
+            assert.equal(parts.join('').split(input).length-1,1);
+            if(usePreset) assert.ok(parts.includes(prefix+input+suffix));
+            else assert.ok(parts.includes('末尾\n\n'+input));
+            assert.equal(out.messages.at(-1).content,'开头');
+            assert.doesNotMatch(parts.join(''),/\[\/?fd-(?:preset|request|auto)-/);
+            assert.match(JSON.stringify(cfg.runLogs[key][0]),usePreset?/已放入预设指定位置/:/已自动注入/);
+            const msg={mes:'故事',is_user:false};ctx.chat.push(msg);events.emit('reply',ctx.chat.length-1,type);
+            events.emit('end'); assert.equal(macro(),'');
+        }
+        assert.equal(calls,independent?1:0);
+        assert.equal(cfg.assessments,undefined);assert.equal(cfg.queued,undefined);
+    }
+});
+
+test('text completions put data at one surviving anchor or the reserved slot and keep the assistant prefix', () => {
+    const input='【公平骰】d100=12', slot=budgetSlot(input), tag=requestTag(42);
+    const before='前\n',after='\n后',tail='\n助手：';
+    const data=before+presetSlot+after+slot+tag+presetSlot+tail;
+    assert.deepEqual(placeInText(data,input,tag),{value:before+input+after+tail,preset:true});
+    assert.deepEqual(placeInText('玩家'+tag+slot+tail,input,tag),{value:'玩家'+input+tail,preset:false});
+    assert.equal(placeInText(data).value,before+after+tail);
+    assert.equal(placeInText('助手：',input,tag).value,input+'\n\n助手：');
+    const alreadyPlaced=[{role:'system',content:before+input+after},{role:'system',content:input},{role:'assistant',content:tail}];
+    assert.deepEqual(placeInChat(alreadyPlaced,input).chat,[alreadyPlaced[0],alreadyPlaced[2]]);
 });

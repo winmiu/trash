@@ -2,7 +2,7 @@ import { rollD100 } from './engine.js';
 import { DEFAULT_DICE, MAX_DICE, floorDice } from './scene-check.js';
 import { beginRun } from './run-log.js';
 import { confirmVerdict, disputedCheck, readRecord, storyPool, storyPrompt } from './story-turn.js';
-import { placeInChat, presentIn } from './delivery.js';
+import { budgetSlot, placeInChat, placeInText, presentIn, presetSlot, requestTag } from './delivery.js';
 import { judgeFloor, supportedProfiles } from './profile-judge.js';
 import { customKey, normalizeAddress, JudgeConfigError } from './judge-api.js';
 import { saveAudit, stringHash } from './reply-audit.js';
@@ -79,6 +79,9 @@ let normalizedReference = null;
 let injectedChat = null;
 let pendingVerdict = null;
 let delivery = null;
+let requestNumber = 0;
+let preparingKey = '';
+let backgroundRuns = 0;
 let judgeJob = null;
 const standardNotes = new Set(Object.values(BUILT_INS).flatMap(p => [...p.events, ...p.reactions].map(row => row[2])));
 const generationNames = { normal:'正常生成', regenerate:'重新生成', swipe:'切换候选回复', continue:'继续生成' };
@@ -137,7 +140,12 @@ function initSettings() {
     }
     cfg.events = normalizeRows(cfg.events, rowsFromPreset(BUILT_INS.balanced.events));
     cfg.reactions = normalizeRows(cfg.reactions, rowsFromPreset(BUILT_INS.balanced.reactions));
-    // Retire network routing on upgrade. No generation path consults old settings or cached verdicts.
+    // These caches predate floor-bound dice. Keep the separate roll migration data.
+    if (Object.hasOwn(cfg, 'assessments') || Object.hasOwn(cfg, 'queued')) {
+        delete cfg.assessments;
+        delete cfg.queued;
+        persist();
+    }
     for (const name of ['autoJudge','compactJudge','storyMode','refereeApi','refereeAddress','refereeModel']) {
         delete cfg[name];
     }
@@ -184,6 +192,7 @@ function isEnabledHere() {
 
 
 function clearInjection() {
+    preparingKey = '';
     delivery = null;
     const ctx = context();
     if (!ctx) return;
@@ -285,11 +294,12 @@ function floorTurn(ctx, cfg, key, reroll = false) {
 
 function updateRerollButton() {
     const button = root?.querySelector('#fd-reroll');
-    if (button) button.disabled = !isEnabledHere() || injectedChat !== null || Boolean(pendingVerdict && !pendingVerdict.fixed) || !!judgeJob;
+    if (button) button.disabled = !isEnabledHere() || injectedChat !== null || Boolean(pendingVerdict && !pendingVerdict.fixed && !pendingVerdict.late) || !!judgeJob;
 }
 
 async function rerollFloor() {
-    if (!isEnabledHere() || injectedChat !== null || (pendingVerdict && !pendingVerdict.fixed) || judgeJob) return;
+    if (!isEnabledHere() || injectedChat !== null || (pendingVerdict && !pendingVerdict.fixed && !pendingVerdict.late) || judgeJob) return;
+    finishPending();
     const ctx = context(), cfg = initSettings(), key = chatKey();
     const log = beginRun(cfg, key, '手动重掷', () => { persist(); renderRunLog(); });
     try {
@@ -308,10 +318,18 @@ function finishPending() {
 }
 
 function generationEnded() {
+    // The host's end notification has no type. A background job can finish first.
+    if (delivery?.interleaved && pendingVerdict) {
+        if (delivery.sent) {
+            pendingVerdict.late = true;
+            clearInjection();
+        }
+        return;
+    }
     clearInjection();
     const pending = pendingVerdict;
     // Streaming can announce the end just before delivery of the completed message.
-    if (!pending || pending.timer) return;
+    if (!pending || pending.timer || pending.late) return;
     pending.timer = setTimeout(() => {
         if (pendingVerdict !== pending) return;
         if (!pending.fixed) pending.log('未收到可确认的正文裁定。本楼保留原骰点。', 'notice');
@@ -326,6 +344,7 @@ function receiveVerdict(id, type) {
     if (!msg || msg.is_user || msg.is_system || Number(id) !== ctx.chat.length - 1) return;
     const {owner} = currentFloor(ctx, initSettings(), pending.key);
     if (owner[FLOOR_FIELD] !== pending.turn) return;
+    clearInjection();
     if (pending.fixed) {
         finishPending();
         saveAudit(msg,pending.turn,pending.turn.verdict);
@@ -378,12 +397,18 @@ function logDiceUsage(turn, log) {
 }
 
 // SillyTavern reads this one named prompt while assembling its own generation request.
-globalThis.FairDiceIndependentInterceptor = async function (_chat, _contextSize, abort, type = 'normal') {
-    if (!Object.hasOwn(generationNames, type) || !isEnabledHere()) { clearInjection(); return; }
+globalThis.FairDiceIndependentInterceptor = async function (requestChat, _contextSize, abort, type = 'normal') {
+    if (!Object.hasOwn(generationNames, type)) {
+        backgroundRuns++;
+        if (delivery) delivery.interleaved = true;
+        return;
+    }
+    if (!isEnabledHere()) { clearInjection(); return; }
     if (judgeJob) { abort(true); return; }
     finishPending();
     clearInjection();
     const ctx = context(), cfg = initSettings(), key = chatKey();
+    const startingBackgroundRuns = backgroundRuns;
     const mode = modeLabel(cfg);
     const log = beginRun(cfg, key, generationNames[type] + ' · ' + mode, () => { persist(); renderRunLog(); });
     try {
@@ -433,9 +458,18 @@ globalThis.FairDiceIndependentInterceptor = async function (_chat, _contextSize,
         finishPending();
         pendingVerdict = {turn, key, log, fixed:Boolean(turn.verdict)};
         injectedChat = key;
-        const nativeChat = ctx.mainApi === 'openai' && !!(ctx.eventTypes ?? ctx.event_types)?.GENERATE_AFTER_DATA;
-        delivery = {prompt, token:turn.token, key, type, log, nativeChat};
-        const slot = nativeChat ? '[fd:' + turn.token + ']' + prompt + '[/fd:' + turn.token + ']' : prompt;
+        const types = ctx.eventTypes ?? ctx.event_types ?? {};
+        const modern = Boolean(types.GENERATE_AFTER_DATA);
+        const tag = requestTag(++requestNumber);
+        delivery = {prompt, tag, key, type, log, typed:!!types.CHAT_COMPLETION_SETTINGS_READY, interleaved:backgroundRuns !== startingBackgroundRuns};
+        // Only tag the transient generation copy, never the saved player message or assistant prefill.
+        const player = requestChat.findLastIndex(m => m?.is_user && typeof m.mes === 'string');
+        if (modern && player >= 0) requestChat[player] = {...requestChat[player], mes:requestChat[player].mes + tag};
+        else if (modern && ctx.mainApi !== 'openai') {
+            // A text-completion opening may contain only an assistant prefill.
+            requestChat.unshift({name:'', is_user:false, mes:tag, extra:{type:'narrator'}});
+        }
+        const slot = modern ? budgetSlot(prompt) : prompt;
         ctx.setExtensionPrompt(PROMPT_KEY, slot, IN_CHAT, EVENT_DEPTH, false, SYSTEM_ROLE,
             () => injectedChat === key && chatKey() === key && isEnabledHere());
         updateRerollButton();
@@ -453,26 +487,51 @@ globalThis.FairDiceIndependentInterceptor = async function (_chat, _contextSize,
 };
 
 function afterData(data, dryRun) {
-    const d = delivery;
-    if (!d || dryRun || d.assembled || d.key !== chatKey() || !isEnabledHere()) return;
-    if (d.nativeChat && Array.isArray(data?.prompt)) {
-        try { data.prompt = placeInChat(data.prompt, d.prompt, d.token); }
-        catch { d.log('酒馆组装时改变了公平骰文本，沿用原请求并检查发送内容。', 'notice'); }
-        d.messages = data.prompt;
-    } else if (typeof data?.prompt === 'string' || typeof data?.input === 'string') {
-        const text = typeof data.prompt === 'string' ? data.prompt : data.input;
-        d.log(text.includes(d.prompt) ? '已在组装好的文本请求中核对到公平骰。' : '已组装文本请求，未找到完整的公平骰提示。', text.includes(d.prompt) ? 'info' : 'notice');
-    } else return;
-    d.assembled = true;
+    const d = !dryRun && delivery?.key === chatKey() && isEnabledHere() ? delivery : null;
+    if (Array.isArray(data?.prompt)) {
+        const owned = d && presentIn(data.prompt, d.tag);
+        // A typed final hook can identify the story even if its history was trimmed.
+        if (!owned && d?.typed) return;
+        const story = owned || (d && !d.interleaved);
+        const result = placeInChat(data.prompt, story ? d.prompt : '');
+        data.prompt = result.chat;
+        if (story) {
+            d.preset = result.preset;
+            if (!d.typed) { d.sent = true; logPlacement(d); }
+        }
+        return;
+    }
+    const field = typeof data?.prompt === 'string' ? 'prompt' : typeof data?.input === 'string' ? 'input' : null;
+    if (!field) return;
+    const owned = d && (data[field].includes(d.tag) || (!d.interleaved && !d.sent));
+    const result = placeInText(data[field], owned ? d.prompt : '', owned ? d.tag : '');
+    data[field] = result.value;
+    if (typeof data.negative_prompt === 'string') data.negative_prompt = placeInText(data.negative_prompt).value;
+    if (owned) {
+        d.sent = true;
+        d.preset = result.preset;
+        if (result.value.includes(d.prompt)) logPlacement(d);
+        else d.log('已组装文本请求，未找到完整的公平骰提示。', 'notice');
+    }
+}
+
+function logPlacement(d) {
+    d.log(d.preset ? '已放入预设指定位置（{{fairdice}}）。' : '已自动注入。');
 }
 
 function checkOutgoing(data) {
+    if (!Array.isArray(data?.messages)) return;
     const d = delivery;
-    if (!d?.messages || d.checked || data?.type !== d.type || d.key !== chatKey()) return;
-    const present = presentIn(data.messages, d.prompt);
-    if (!present && data.messages !== d.messages) return;
-    d.checked = true;
-    d.log(present ? '已在酒馆发往接口的正文请求中核对到公平骰。' : '正文请求发出前未找到完整的公平骰提示。', present ? 'info' : 'notice');
+    if (!d || data.type !== d.type || d.key !== chatKey() || !isEnabledHere()) {
+        data.messages = placeInChat(data.messages).chat;
+        return;
+    }
+    const result = placeInChat(data.messages, d.prompt);
+    data.messages = result.chat;
+    if (!result.existing) d.preset = result.preset;
+    d.sent = true;
+    logPlacement(d);
+    d.log('已在酒馆发往接口的正文请求中核对到公平骰。');
 }
 
 function customize(cfg) {
@@ -706,7 +765,7 @@ function buildUI() {
 
           <details class="fd-drawer" id="fd-connection"><summary>独立裁判</summary>
             <div class="fd-onbar"><label for="fd-judge-on">启用独立裁判</label><label class="fd-switch"><input id="fd-judge-on" type="checkbox" aria-label="启用独立裁判"><span></span></label></div>
-            <p class="fd-help">关闭时判定随正文一次完成。开启后新楼额外请求一次裁判，已确认的同楼裁定直接复用。此设置用于所有已启用公平骰的聊天。</p>
+            <p class="fd-help">关闭时判定随正文一次完成。开启后新楼额外请求一次裁判，已确认的同楼裁定直接复用。两种模式均可用 {{fairdice}} 指定预设位置。</p>
             <div id="fd-judge-options" hidden><div class="fd-presets"><label for="fd-judge-profile">裁判 API</label><select id="fd-judge-profile"></select></div>
               <div id="fd-judge-fields" hidden>
                 <label>接口地址<input type="url" id="fd-judge-address" placeholder="https://example.com/v1" spellcheck="false"></label>
@@ -725,7 +784,7 @@ function buildUI() {
           </details>
           <footer class="fd-foot">
             <small>借鉴名单 · <a href="https://github.com/khangdh0202/SillyTavern-DiceWeaver" target="_blank" rel="noopener noreferrer">DiceWeaver</a>、<a href="https://github.com/brucestarkallen/SillyTavern-Arbiter-Fight-and-Battle" target="_blank" rel="noopener noreferrer">SillyTavern Arbiter</a></small>
-            <small class="fd-signature"><span>v2.4.0</span> winmiu</small>
+            <small class="fd-signature"><span>v2.5.0</span> winmiu</small>
           </footer>
         </div>
       </details>`;
@@ -798,6 +857,14 @@ export function onActivate() {
     if (activationRegistered || !ctx?.eventSource?.on) return;
     activationRegistered = true;
     const types = ctx.eventTypes || ctx.event_types || {};
+    const macro = () => types.GENERATE_AFTER_DATA && isEnabledHere() && (delivery || preparingKey === chatKey()) ? presetSlot : '';
+    if (typeof ctx.registerMacro === 'function') ctx.registerMacro('fairdice', macro, '在此处放入本楼公平骰。');
+    else ctx.macros?.register?.('fairdice', {description:'在此处放入本楼公平骰。', handler:macro});
+    if (types.GENERATION_STARTED) ctx.eventSource.on(types.GENERATION_STARTED, (type, _options, dryRun) => {
+        if (dryRun) return;
+        if (Object.hasOwn(generationNames, type)) preparingKey = chatKey();
+        else if (delivery) delivery.interleaved = true;
+    });
     const openSettings = () => {
         if (extensionActive) { init(); entry?.open(); }
         return '';
