@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { actionOdds, DIFFICULTY } from '../engine.js';
 import { auditText, checkInstructions } from '../scene-check.js';
-import { confirmVerdict, disputedCheck, readRecord, storyPool, storyPrompt, judgePrompt } from '../story-turn.js';
+import { confirmVerdict, inspectVerdict, inspectReply, readRecord, storyPool, storyPrompt, judgePrompt } from '../story-turn.js';
 
 test('action rule names, numerical base chances and boundary comparisons match the engine', () => {
     const turn={die:88};
@@ -17,8 +17,8 @@ test('action rule names, numerical base chances and boundary comparisons match t
     }
     assert.match(auditText(confirmVerdict({die:50},'行|一般|中性|50%成功|修理古钟')),/50 ≤ 50，成功/);
     assert.match(auditText(['行动 · 旧楼。d100=88 / 阈值 1%，失败。']),/88 > 1，失败/);
-    assert.match(disputedCheck(turn,'行|极难|不利|5%败|工具不合适'),/复核.*88 > 1，失败/);
-    assert.equal(disputedCheck(turn,'行|极低|不明|失败|工具不合适'),'');
+    assert.match(inspectVerdict(turn,'行|极难|不利|5%败|工具不合适').problem,/复核.*88 > 1，失败/);
+    assert.match(inspectVerdict(turn,'行|极低|不明|失败|工具不合适').problem,/行动难度无法识别.*极低/);
 });
 
 test('one-line model decisions are checked against the real threshold and weighted tickets', () => {
@@ -65,7 +65,7 @@ test('multiple checks consume only the ordered prefix in both modes; weighted ch
     assert.equal(auditText(confirmVerdict(turn,'略|只是在问好')),'');
     assert.equal(auditText(confirmVerdict(turn,'事|0|E1|到了正点')),'');
     assert.equal(confirmVerdict(turn,main.replace('50%败','50%成')),null);
-    assert.match(disputedCheck(turn,main.replace('50%败','50%成')),/#2.*86 > 50/);
+    assert.match(inspectVerdict(turn,main.replace('50%败','50%成')).problem,/第 2 颗骰.*86 > 50/);
     assert.equal(confirmVerdict({...turn,dice:[18]},main),null);
     const full={...turn,dice:Array.from({length:15},(_,i)=>i+1),die:1};
     const rows=full.dice.map((_,i)=>'行|一般|中性|50%成|动作'+(i+1)+'/现场依据');
@@ -147,4 +147,45 @@ test('the prompt offers each narrative branch only with its own active candidate
             assert.match(prompt, /战：/);
         }
     }
+});
+
+test('annotated values, equivalent outcomes, and skipped optional branches preserve a confirmed success or failure', () => {
+    const turn={dice:[19,55],token:'abc'};
+    const rows='行｜一般５０｜中性（０）｜阈值50，取第一骰d100=19≤50，成功｜赶到站台；行|一般50|中性0|阈值50，取第2骰d100=55>50，检定未通过|取回车票；事/人按剧情自然推进略过。';
+    const review=inspectVerdict(turn,rows);
+    assert.match(review.verdict[0],/19 ≤ 50，成功/);
+    assert.match(review.verdict[1],/55 > 50，失败/);
+    assert.match(review.notes.join(' '),/未通过.*按「失败」核对/);
+    assert.match(review.notes.join(' '),/不占骰/);
+    for (const [fragment,replacement,field] of [
+        ['取第一骰','取第二骰','骰序'],['d100=19','d100=18','骰点'],['阈值50','阈值45','阈值'],
+        ['≤50','≤51','阈值'],['≤50','>50','比较符号'],['，成功｜','，失败｜','成败'],
+        ['一般５０','一般45','一般'],['中性（０）','中性15','中性'],['一般50','未知','行动难度'],
+    ]) {
+        const failed=inspectVerdict(turn,rows.replace(fragment,replacement));
+        assert.equal(failed.verdict,null);
+        assert.ok(failed.problem.includes(field),failed.problem);
+    }
+    const partial=inspectVerdict(turn,rows.replace('d100=55','d100=56'));
+    assert.equal(partial.checked.length,1);assert.match(partial.problem,/第 2 行.*骰点不符.*55 > 50，失败/);
+    assert.match(inspectVerdict(turn,'战|一般|优势65|中性0|1人|*|抢球',true).verdict[0],/19 ≤ 65，成功/);
+});
+
+test('only an explicit matching current-reply receipt recovers an omitted record or missing goal', () => {
+    const turn={dice:[19,55],token:'abc'};
+    const math='行|一般50|中性0|阈值50，取第一骰d100=19≤50，成功';
+    const line='- 公平骰检定：赶到站台（'+math+'）。事/人按剧情自然推进略过。';
+    const msg={mes:'故事。',extra:{reasoning:line}};
+    assert.match(inspectVerdict(turn,math).problem,/19 ≤ 50，成功.*缺少「目标或依据」/);
+    assert.match(inspectReply(turn,msg,null,'normal').verdict[0],/赶到站台.*19 ≤ 50，成功/);
+    assert.match(inspectReply(turn,msg,{body:'故事。',record:math},'normal').notes[0],/补全/);
+    assert.equal(inspectReply(turn,msg,null,'continue').verdict,null);
+    assert.equal(inspectReply(turn,{...msg,mes:'故事。<!--FD-abc 未完成'},null,'normal').verdict,null);
+    for (const s of [line.replace('=19','=20'),line.replace('事/人按剧情自然推进略过。',''),line+'\n'+line.replace('赶到站台','买票'),line+'\n战|一般|相当|中性|1|成|抢球']) {
+        assert.equal(inspectReply(turn,{...msg,extra:{reasoning:s}},null,'normal').verdict,null);
+    }
+    const bad=inspectReply(turn,msg,{body:'故事。',record:math.replace('=19','=20')+'|赶到站台'},'normal');
+    assert.equal(bad.verdict,null);assert.match(bad.problem,/骰点不符/);assert.match(bad.notes.join(' '),/说明单独复核/);
+    const primary=inspectReply(turn,{...msg,extra:{reasoning:line.replace('=19','=20')}},{body:'故事。',record:math+'|赶到站台'},'normal');
+    assert.ok(primary.verdict);assert.match(primary.notes.join(' '),/另附检定说明与它不一致.*骰点不符/);
 });

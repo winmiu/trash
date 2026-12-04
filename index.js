@@ -1,7 +1,7 @@
 import { rollD100 } from './engine.js';
 import { DEFAULT_DICE, MAX_DICE, floorDice } from './scene-check.js';
 import { beginRun } from './run-log.js';
-import { confirmVerdict, disputedCheck, readRecord, storyPool, storyPrompt } from './story-turn.js';
+import { inspectReply, inspectVerdict, readRecord, storyPool, storyPrompt } from './story-turn.js';
 import { budgetSlot, placeInChat, placeInText, presentIn, presetSlot, requestTag } from './delivery.js';
 import { workflowCandidates } from './workflow-position.js';
 import { judgeFloor, supportedProfiles } from './profile-judge.js';
@@ -366,7 +366,11 @@ function receiveVerdict(id, type) {
     }
     const token = pending.turn.token;
     const item = readRecord(msg.mes, token);
-    if (!item && /<!--FD-[a-f0-9]{16}\s/.test(msg.mes ?? '')) return;
+    if (!item && !msg.mes.includes('<!--FD-'+token) && /<!--FD-[a-f0-9]{16}\s/.test(msg.mes)) {
+        pending.log('收到其他楼层或骰组的记录，已忽略，继续等待本楼裁定。','notice');
+        return;
+    }
+    const review = inspectReply(pending.turn,msg,item,pending.type);
     finishPending();
     if (item) {
         msg.mes = item.body;
@@ -378,23 +382,24 @@ function receiveVerdict(id, type) {
                 const info = msg.swipe_info?.[i];
                 if (info && i !== msg.swipe_id) {
                     info.extra ??= {};
-                    const alternate = confirmVerdict(pending.turn,swipe.record);
-                    saveAudit({mes:swipe.body,extra:info.extra},pending.turn,alternate,alternate ? '' : disputedCheck(pending.turn,swipe.record));
+                    const alternate = inspectVerdict(pending.turn,swipe.record);
+                    saveAudit({mes:swipe.body,extra:info.extra},pending.turn,alternate.verdict,alternate.problem);
                 }
             }
         }
         const display = readRecord(msg.extra?.display_text, token);
         if (display) msg.extra.display_text = display.body;
     }
-    const verdict = item?.body.trim() && confirmVerdict(pending.turn, item.record);
-    const disputed = !verdict && disputedCheck(pending.turn,item?.record);
-    saveAudit(msg,pending.turn,verdict,disputed);
+    const {verdict,notes,problem} = review;
+    saveAudit(msg,pending.turn,verdict,problem);
+    for (const note of notes) pending.log(note);
     if (verdict) {
         pending.turn.verdict = verdict;
+        pending.log('本楼裁定已核对并锁定，重生成和续写沿用。');
         logDiceUsage(pending.turn, pending.log);
     } else {
-        if (disputed) pending.log(disputed, 'notice');
-        pending.log(item ? '裁定条件或成败未通过本机校验，保留正文和本楼骰点。' : '本次回复未附可识别的裁定，保留正文和本楼骰点。', 'notice');
+        for (const line of review.checked ?? []) pending.log('此项已核对，整楼尚未锁定：' + line);
+        pending.log('本楼未锁定。' + problem + ' 正文和原骰序已保留。', 'notice');
     }
     ctx.saveMetadataDebounced?.();
     if (item) ctx.updateMessageBlock?.(id, msg);
@@ -440,13 +445,13 @@ globalThis.FairDiceIndependentInterceptor = async function (requestChat, _contex
             const timeout = setTimeout(() => controller.abort('timeout'), 60000);
             try {
                 log(mode + '：准备本楼裁判请求，正文等待裁定。');
-                const verdict = await judgeFloor(ctx, cfg, turn, standardNotes, controller.signal);
+                const verdict = await judgeFloor(ctx, cfg, turn, standardNotes, controller.signal, log);
                 if (controller.signal.aborted) throw new Error('裁判请求已取消');
                 if (key !== chatKey() || !isEnabledHere() || currentFloor(ctx,cfg,key).owner[FLOOR_FIELD] !== turn) { abort(true); return; }
                 turn.verdict = verdict;
                 ctx.saveMetadataDebounced?.();
                 judged = true;
-                log('裁判已返回，裁定已通过本机校验。');
+                log('裁判已返回，本楼裁定已核对并锁定。');
             } catch (error) {
                 if (controller.signal.reason === 'judge-off' && !cfg.judgeEnabled && key === chatKey() && isEnabledHere() && currentFloor(ctx,cfg,key).owner[FLOOR_FIELD] === turn) {
                     judgeCancelled = true;
@@ -469,7 +474,7 @@ globalThis.FairDiceIndependentInterceptor = async function (requestChat, _contex
         }
         const prompt = storyPrompt(turn, standardNotes);
         finishPending();
-        pendingVerdict = {turn, key, log, fixed:Boolean(turn.verdict)};
+        pendingVerdict = {turn, key, type, log, fixed:Boolean(turn.verdict)};
         injectedChat = key;
         const types = ctx.eventTypes ?? ctx.event_types ?? {};
         const modern = Boolean(types.GENERATE_AFTER_DATA);
@@ -807,7 +812,7 @@ function buildUI() {
           </details>
           <footer class="fd-foot">
             <small>借鉴名单 · <a href="https://github.com/khangdh0202/SillyTavern-DiceWeaver" target="_blank" rel="noopener noreferrer">DiceWeaver</a>、<a href="https://github.com/brucestarkallen/SillyTavern-Arbiter-Fight-and-Battle" target="_blank" rel="noopener noreferrer">SillyTavern Arbiter</a></small>
-            <small class="fd-signature"><span>v2.6.0</span> winmiu</small>
+            <small class="fd-signature"><span>v2.6.1</span> winmiu</small>
           </footer>
         </div>
       </details>`;

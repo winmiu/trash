@@ -206,7 +206,7 @@ test('a dedicated judge validates final text parts and does not accept hidden re
             [{choices:[{finish_reason:'length',message:{content:line}}]},/长度上限/],
             [{error:{message:'Unauthorized'}},/鉴权/],
             [{choices:[{message:{content:null,reasoning_content:line}}]},/没有最终裁定/],
-            [{choices:[{message:{content:'叙述一段故事'}}]},/栏位未通过校验/],
+            [{choices:[{message:{content:'叙述一段故事'}}]},/未锁定.*第 1 行.*分支无法识别/],
         ]) {
             reply=response;
             await assert.rejects(judge(),error);

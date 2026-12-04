@@ -1,4 +1,4 @@
-import { confirmVerdict, judgePrompt } from './story-turn.js';
+import { inspectVerdict, judgePrompt } from './story-turn.js';
 import { customJudge, mainJudge, judgeText, JudgeConfigError, JUDGE_TOKEN_LIMIT } from './judge-api.js';
 import { floorDice } from './scene-check.js';
 
@@ -26,7 +26,7 @@ function excerpt(value, limit) {
     return text.slice(0,head) + '…' + text.slice(-(limit-head-1));
 }
 
-export async function judgeFloor(ctx, cfg, turn, omittedNotes, signal) {
+export async function judgeFloor(ctx, cfg, turn, omittedNotes, signal, log) {
     const c = ctx.getCharacterCardFields?.() ?? {};
     const data = ctx.characters?.[ctx.characterId]?.data ?? {};
     const fields = [['玩家',c.persona],['角色',c.description || data.description],['性格',c.personality || data.personality],['场景',c.scenario || data.scenario]];
@@ -48,7 +48,11 @@ export async function judgeFloor(ctx, cfg, turn, omittedNotes, signal) {
     record = record.replace(/^(?:<think\b[^>]*>[\s\S]*?<\/think>\s*)+/i, '').trim();
     if (!record || /^<think\b/i.test(record)) throw new JudgeConfigError('接口已返回，但没有最终裁定文本');
     const fence = /^`{3}[^\r\n`]*\r?\n([\s\S]*?)\r?\n`{3}$/.exec(record);
-    const verdict = confirmVerdict(turn, (fence?.[1] ?? record).trim(), true);
-    if (!verdict) throw new JudgeConfigError('已收到裁判文本，但裁定行的分支、条件或栏位未通过校验');
-    return verdict;
+    const review = inspectVerdict(turn,(fence?.[1] ?? record).trim(),true);
+    for (const note of review.notes) log?.(note);
+    if (!review.verdict) {
+        for (const line of review.checked ?? []) log?.('此项已核对，整楼尚未锁定：' + line);
+        throw new JudgeConfigError('本楼未锁定。' + review.problem);
+    }
+    return review.verdict;
 }
