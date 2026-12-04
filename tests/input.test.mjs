@@ -3,6 +3,7 @@ import test from 'node:test';
 import { EventEmitter } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { budgetSlot, placeInChat, placeInText, presentIn, presetSlot, requestTag } from '../delivery.js';
+import { workflowCandidates } from '../workflow-position.js';
 import { judgeFloor } from '../profile-judge.js';
 import { customJudge, customKey, normalizeAddress, mainJudge } from '../judge-api.js';
 
@@ -343,7 +344,10 @@ test('one preset position survives across both judge modes, retries, and concurr
         globalThis.document=Object.assign(new EventTarget(),{readyState:'loading',scripts:[{src:url.href}]});
         globalThis.SillyTavern={getContext:()=>ctx}; await import(url.href);
         const hook=globalThis[manifest.generate_interceptor];
-        const options=['normal','regenerate','continue','swipe'];
+        const flowBody='【行动判定】\n按角色能力处理当前行动。\n【开始正文】';
+        ctx.chatCompletionSettings={prompts:[{identifier:'flow',name:'写作思维链',role:'system',content:flowBody}],
+            prompt_order:[{character_id:100001,order:[{identifier:'flow',enabled:true}]}]};
+        const options=['normal','regenerate','continue','swipe','regenerate'];
         let floor;
         for (const [i,type] of options.entries()) {
             const transient=[{...ctx.chat[0]}];
@@ -356,29 +360,33 @@ test('one preset position survives across both judge modes, retries, and concurr
             assert.ok(input.startsWith(independent?'【公平骰·本楼裁定】':'【公平骰】'));
             const auto=ctx.extensionPrompts[slot].value, tagged=transient[0].mes;
             assert.equal(ctx.chat[0].mes,'我修表。');
-            const usePreset=i!==1;
+            const usePreset=i!==1 && i!==4;
             const prefix='判定前\n', suffix='\n继续写故事';
             const anchor=usePreset?early:'';
             assert.equal(macro(),early);
             const image={type:'image_url',image_url:{url:'example'}};
             const draft={prompt:[
                 {role:'system',content:auto},{role:'system',content:[image,{type:'text',text:prefix+anchor+suffix}]},
-                {role:'user',content:i===2?'截短历史':tagged},{role:'system',content:'末尾'+anchor},{role:'assistant',content:'开头'}]};
+                {role:'user',content:i===2?'截短历史':tagged},{role:'system',content:i===4?flowBody:'末尾'+anchor},{role:'assistant',content:'开头'}]};
             const quiet={prompt:[{role:'system',content:'摘要'+macro()+auto}]};
-            events.emit('start','quiet',{},false); await hook([],100,()=>assert.fail(),'quiet');
-            events.emit('assemble',quiet,false);
-            const other={messages:quiet.prompt,type:'quiet'};events.emit('out',other);
-            assert.deepEqual(other.messages,[{role:'system',content:'摘要'}]);
-            events.emit('end'); // untyped notification from background, before actual story sends
+            if (i!==4) {
+                events.emit('start','quiet',{},false); await hook([],100,()=>assert.fail(),'quiet');
+                events.emit('assemble',quiet,false);
+                const other={messages:quiet.prompt,type:'quiet'};events.emit('out',other);
+                assert.deepEqual(other.messages,[{role:'system',content:'摘要'}]);
+            }
+            events.emit('end'); // can also arrive without a preceding background intercept
             events.emit('assemble',draft,false);
-            const out={type,messages:draft.prompt};events.emit('out',out);
+            const out={type:i===4?undefined:type,messages:draft.prompt};events.emit('out',out);
             const parts=out.messages.flatMap(m=>typeof m.content==='string'?[m.content]:m.content.map(p=>p.text||''));
             assert.equal(parts.join('').split(input).length-1,1);
             if(usePreset) assert.ok(parts.includes(prefix+input+suffix));
+            else if(i===4) assert.ok(parts.includes(flowBody.replace('【行动判定】','【行动判定】\n'+input)));
             else assert.ok(parts.includes('末尾\n\n'+input));
             assert.equal(out.messages.at(-1).content,'开头');
             assert.doesNotMatch(parts.join(''),/\[\/?fd-(?:preset|request|auto)-/);
             assert.match(JSON.stringify(cfg.runLogs[key][0]),usePreset?/已放入预设指定位置/:/已自动注入/);
+            if (i===4) assert.match(JSON.stringify(cfg.runLogs[key][0]),/已自动注入预设「写作思维链」/);
             const msg={mes:'故事',is_user:false};ctx.chat.push(msg);events.emit('reply',ctx.chat.length-1,type);
             events.emit('end'); assert.equal(macro(),'');
         }
@@ -397,4 +405,40 @@ test('text completions put data at one surviving anchor or the reserved slot and
     assert.equal(placeInText('助手：',input,tag).value,input+'\n\n助手：');
     const alreadyPlaced=[{role:'system',content:before+input+after},{role:'system',content:input},{role:'assistant',content:tail}];
     assert.deepEqual(placeInChat(alreadyPlaced,input).chat,[alreadyPlaced[0],alreadyPlaced[2]]);
+});
+
+test('automatic workflow placement respects enabled entries, triggers, roles, and an explicit position', () => {
+    const body='[行动判定]\n核对目标与环境。', input='【公平骰】本楼数据';
+    const row={identifier:'flow',role:'system',name:'冒险写作流程',content:body,injection_trigger:['normal']};
+    const settings={prompts:[row],prompt_order:[{character_id:100001,order:[{identifier:'flow',enabled:true}]}]};
+    const ctx={mainApi:'openai',chatCompletionSettings:settings,chat:[]};
+    const originals=JSON.stringify(settings);
+    const targets=workflowCandidates(ctx,'normal');
+    const message={role:'system',content:[{type:'image_url',image_url:{url:'test'}},{type:'text',text:'设定。\n'+body+'\n继续正文。'}]};
+    const result=placeInChat([message,{role:'system',content:budgetSlot(input)}],input,targets);
+    assert.equal(result.workflow,row.name);
+    assert.equal(result.chat[0].content[1].text,'设定。\n[行动判定]\n'+input+'\n核对目标与环境。\n继续正文。');
+    assert.equal(result.chat[0].content[0],message.content[0]);
+    assert.equal(JSON.stringify(settings),originals);
+    assert.equal(workflowCandidates(ctx,'continue').length,0);
+    const manual=placeInChat([message,{role:'system',content:'手动'+presetSlot}],input,targets);
+    assert.equal(manual.preset,true);assert.equal(manual.chat[0],message);
+    assert.equal(placeInChat([message,message],input,targets).workflow,undefined);
+    ctx.chat=[{is_user:true,mes:'讨论示例 '+body}];
+    assert.equal(workflowCandidates(ctx,'normal').length,0);
+    settings.prompt_order[0].order[0].enabled=false;
+    assert.equal(workflowCandidates({...ctx,chat:[]},'normal').length,0);
+});
+
+test('text workflow is located only from the active settings; cropped or duplicate headings fall back', () => {
+    const template='{{system}}\n## 思维链\n按这里的步骤开场。\n{{description}}';
+    const ctx={mainApi:'textgenerationwebui',powerUserSettings:{context:{story_string:template}},chat:[]};
+    const candidates=workflowCandidates(ctx,'normal'), input='【公平骰】骰序', tag=requestTag(91);
+    const raw='人设\n## 思维链\n按这里的步骤开场。\n背景\n玩家'+tag+budgetSlot(input)+'\n助手：';
+    const placed=placeInText(raw,input,tag,candidates);
+    assert.equal(placed.workflow,'上下文模板');assert.match(placed.value,/## 思维链\n【公平骰】骰序\n按这里的步骤开场/);
+    assert.equal(placed.value.split(input).length,2);assert.ok(placed.value.endsWith('助手：'));
+    for(const value of [raw.replace('## 思维链','节选'),raw+'\n## 思维链\n']) {
+        const result=placeInText(value,input,tag,candidates);assert.equal(result.workflow,undefined);assert.equal(result.value.split(input).length,2);
+    }
 });

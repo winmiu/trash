@@ -1,3 +1,5 @@
+import { locateWorkflow } from './workflow-position.js';
+
 /* Internal markers survive macro expansion and are removed before sending the request. */
 const nonce = Math.random().toString(36).slice(2);
 export const presetSlot = '[fd-preset-' + nonce + ']';
@@ -48,7 +50,7 @@ export function presentIn(messages, text) {
 }
 
 // The first surviving preset position wins, even in a mixed image/text message.
-export function placeInChat(messages, text = '') {
+export function placeInChat(messages, text = '', workflows = []) {
     let placed = false;
     const preset = presentIn(messages, presetSlot);
     const chat = mapContent(messages, value => {
@@ -64,6 +66,27 @@ export function placeInChat(messages, text = '') {
         });
     });
     if (!text || placed) return {chat, preset, existing:placed && !preset};
+    if (workflows.length) {
+        const parts = [];
+        for (let i = 0; i < chat.length; i++) {
+            const {role,content,tool_calls} = chat[i];
+            if (role === 'tool' || tool_calls) continue;
+            // Trailing assistant content may be a prefill or the text currently being continued.
+            if (role === 'assistant' && chat.slice(i).every(m => m.role === 'assistant')) break;
+            if (typeof content === 'string') parts.push({i, role, text:content});
+            else if (Array.isArray(content)) content.forEach((p,j) => {
+                if (p?.type === 'text') parts.push({i,j,role,text:p.text});
+            });
+        }
+        const hit = locateWorkflow(parts, workflows);
+        if (hit) {
+            const msg = chat[hit.i];
+            const value = insertAt(hit, text);
+            const content = hit.j === undefined ? value : msg.content.map((p,j) => j === hit.j ? {...p,text:value} : p);
+            chat[hit.i] = {...msg,content};
+            return {chat,preset:false,workflow:hit.name};
+        }
+    }
     let at = chat.length;
     while (at && chat[at - 1].role === 'assistant' && !chat[at - 1].tool_calls) at--;
     const last = chat[at - 1];
@@ -73,9 +96,18 @@ export function placeInChat(messages, text = '') {
     return {chat, preset:false};
 }
 
-export function placeInText(value, text = '', tag = '') {
+function insertAt(hit, text) {
+    return hit.text.slice(0,hit.at) + (hit.after ? '\n' + text : text + '\n') + hit.text.slice(hit.at);
+}
+
+export function placeInText(value, text = '', tag = '', workflows = []) {
     const preset = value.includes(presetSlot);
     const hasBudget = value.includes(start) && value.includes(end);
+    if (text && !preset && workflows.length) {
+        const clean = stripBudget(value).replace(requestTags, '');
+        const hit = locateWorkflow([{text:clean}], workflows);
+        if (hit) return {value:insertAt(hit,text),preset:false,workflow:hit.name};
+    }
     // Keep the host's existing text-completion position and its assistant prefix.
     const target = preset ? presetSlot : hasBudget ? start : tag;
     let clean = stripBudget(value, !preset && text ? start : '');

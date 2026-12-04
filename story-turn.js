@@ -47,12 +47,12 @@ export function judgePrompt(turn, omittedNotes) {
 
 export function storyPrompt(turn, omittedNotes) {
     if (turn.verdict?.length) {
-        const verdict = '【公平骰·本楼裁定】' + turn.verdict.map(briefVerdict).join('；');
+        const verdict = '【公平骰·本楼裁定】动笔前沿用：' + turn.verdict.map(briefVerdict).join('；');
         if (!auditText(turn.verdict)) return verdict + ' 依主预设写故事。';
         return verdict + '（点数/阈值）本楼不补判。' + floorOutcomeRule;
     }
     const lines = [
-        '【公平骰】' + sceneRules, checkInstructions(floorDice(turn)),
+        '【公平骰】动笔前完成本楼判定，再按主预设写正文。' + sceneRules, checkInstructions(floorDice(turn)),
     ];
     if (turn.events.items.length) lines.push('事：自然转场按时地、未完事务。' + describe(turn.events, omittedNotes, false));
     if (turn.reactions.items.length) lines.push('人：未决NPC选择按动机、关系和代价。' + describe(turn.reactions, omittedNotes, false));

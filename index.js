@@ -3,6 +3,7 @@ import { DEFAULT_DICE, MAX_DICE, floorDice } from './scene-check.js';
 import { beginRun } from './run-log.js';
 import { confirmVerdict, disputedCheck, readRecord, storyPool, storyPrompt } from './story-turn.js';
 import { budgetSlot, placeInChat, placeInText, presentIn, presetSlot, requestTag } from './delivery.js';
+import { workflowCandidates } from './workflow-position.js';
 import { judgeFloor, supportedProfiles } from './profile-judge.js';
 import { customKey, normalizeAddress, JudgeConfigError } from './judge-api.js';
 import { saveAudit, stringHash } from './reply-audit.js';
@@ -292,13 +293,19 @@ function floorTurn(ctx, cfg, key, reroll = false) {
     return {turn, label, source:reroll ? '手动重掷' : migrated ? '沿用升级前的骰点' : '首次准备'};
 }
 
+function floorBusy() {
+    return !!judgeJob || (!delivery?.endedEarly && (injectedChat !== null ||
+        Boolean(pendingVerdict && !pendingVerdict.fixed && !pendingVerdict.late)));
+}
+
 function updateRerollButton() {
     const button = root?.querySelector('#fd-reroll');
-    if (button) button.disabled = !isEnabledHere() || injectedChat !== null || Boolean(pendingVerdict && !pendingVerdict.fixed && !pendingVerdict.late) || !!judgeJob;
+    if (button) button.disabled = !isEnabledHere() || floorBusy();
 }
 
 async function rerollFloor() {
-    if (!isEnabledHere() || injectedChat !== null || (pendingVerdict && !pendingVerdict.fixed && !pendingVerdict.late) || judgeJob) return;
+    if (!isEnabledHere() || floorBusy()) return;
+    clearInjection();
     finishPending();
     const ctx = context(), cfg = initSettings(), key = chatKey();
     const log = beginRun(cfg, key, '手动重掷', () => { persist(); renderRunLog(); });
@@ -319,6 +326,12 @@ function finishPending() {
 
 function generationEnded() {
     // The host's end notification has no type. A background job can finish first.
+    if (delivery?.modern && !delivery.sent && pendingVerdict) {
+        if (!delivery.endedEarly) delivery.log('收到生成结束通知，尚未核对到正文请求。保留本楼等待核对。', 'notice');
+        delivery.endedEarly = true;
+        updateRerollButton();
+        return;
+    }
     if (delivery?.interleaved && pendingVerdict) {
         if (delivery.sent) {
             pendingVerdict.late = true;
@@ -461,7 +474,8 @@ globalThis.FairDiceIndependentInterceptor = async function (requestChat, _contex
         const types = ctx.eventTypes ?? ctx.event_types ?? {};
         const modern = Boolean(types.GENERATE_AFTER_DATA);
         const tag = requestTag(++requestNumber);
-        delivery = {prompt, tag, key, type, log, typed:!!types.CHAT_COMPLETION_SETTINGS_READY, interleaved:backgroundRuns !== startingBackgroundRuns};
+        delivery = {prompt, tag, key, type, log, modern, workflows:workflowCandidates(ctx,type),
+            typed:!!types.CHAT_COMPLETION_SETTINGS_READY, interleaved:backgroundRuns !== startingBackgroundRuns};
         // Only tag the transient generation copy, never the saved player message or assistant prefill.
         const player = requestChat.findLastIndex(m => m?.is_user && typeof m.mes === 'string');
         if (modern && player >= 0) requestChat[player] = {...requestChat[player], mes:requestChat[player].mes + tag};
@@ -493,42 +507,51 @@ function afterData(data, dryRun) {
         // A typed final hook can identify the story even if its history was trimmed.
         if (!owned && d?.typed) return;
         const story = owned || (d && !d.interleaved);
-        const result = placeInChat(data.prompt, story ? d.prompt : '');
+        const result = placeInChat(data.prompt, story ? d.prompt : '', story ? d.workflows : []);
         data.prompt = result.chat;
         if (story) {
             d.preset = result.preset;
+            d.workflow = result.workflow;
+            d.messages = result.chat;
             if (!d.typed) { d.sent = true; logPlacement(d); }
         }
         return;
     }
     const field = typeof data?.prompt === 'string' ? 'prompt' : typeof data?.input === 'string' ? 'input' : null;
     if (!field) return;
-    const owned = d && (data[field].includes(d.tag) || (!d.interleaved && !d.sent));
-    const result = placeInText(data[field], owned ? d.prompt : '', owned ? d.tag : '');
+    const owned = d && (data[field].includes(d.tag) || (!d.interleaved && !d.endedEarly && !d.sent));
+    const result = placeInText(data[field], owned ? d.prompt : '', owned ? d.tag : '', owned ? d.workflows : []);
     data[field] = result.value;
     if (typeof data.negative_prompt === 'string') data.negative_prompt = placeInText(data.negative_prompt).value;
     if (owned) {
         d.sent = true;
         d.preset = result.preset;
+        d.workflow = result.workflow;
         if (result.value.includes(d.prompt)) logPlacement(d);
         else d.log('已组装文本请求，未找到完整的公平骰提示。', 'notice');
     }
 }
 
 function logPlacement(d) {
-    d.log(d.preset ? '已放入预设指定位置（{{fairdice}}）。' : '已自动注入。');
+    d.endedEarly = false;
+    updateRerollButton();
+    d.log(d.preset ? '已放入预设指定位置（{{fairdice}}）。' : d.workflow ?
+        '已自动注入预设「' + d.workflow + '」的写作前判定步骤。' : '已自动注入。本楼使用独立的写作前判定步骤。');
 }
 
 function checkOutgoing(data) {
     if (!Array.isArray(data?.messages)) return;
     const d = delivery;
-    if (!d || data.type !== d.type || d.key !== chatKey() || !isEnabledHere()) {
+    // Some callers omit the generation type. Require this generation's tag or its assembled message objects.
+    const ownedUntyped = d && !data.type && (presentIn(data.messages,d.tag) ||
+        data.messages.some(m => d.messages?.includes(m) && presentIn([m],d.prompt)));
+    if (!d || (data.type !== d.type && !ownedUntyped) || d.key !== chatKey() || !isEnabledHere()) {
         data.messages = placeInChat(data.messages).chat;
         return;
     }
-    const result = placeInChat(data.messages, d.prompt);
+    const result = placeInChat(data.messages, d.prompt, d.workflows);
     data.messages = result.chat;
-    if (!result.existing) d.preset = result.preset;
+    if (!result.existing) { d.preset = result.preset; d.workflow = result.workflow; }
     d.sent = true;
     logPlacement(d);
     d.log('已在酒馆发往接口的正文请求中核对到公平骰。');
@@ -765,7 +788,7 @@ function buildUI() {
 
           <details class="fd-drawer" id="fd-connection"><summary>独立裁判</summary>
             <div class="fd-onbar"><label for="fd-judge-on">启用独立裁判</label><label class="fd-switch"><input id="fd-judge-on" type="checkbox" aria-label="启用独立裁判"><span></span></label></div>
-            <p class="fd-help">关闭时判定随正文一次完成。开启后新楼额外请求一次裁判，已确认的同楼裁定直接复用。两种模式均可用 {{fairdice}} 指定预设位置。</p>
+            <p class="fd-help">关闭时随正文判定。开启后新楼额外请求一次裁判，同楼沿用结果。两种模式都会自动寻找预设的写作前判定步骤。</p>
             <div id="fd-judge-options" hidden><div class="fd-presets"><label for="fd-judge-profile">裁判 API</label><select id="fd-judge-profile"></select></div>
               <div id="fd-judge-fields" hidden>
                 <label>接口地址<input type="url" id="fd-judge-address" placeholder="https://example.com/v1" spellcheck="false"></label>
@@ -784,7 +807,7 @@ function buildUI() {
           </details>
           <footer class="fd-foot">
             <small>借鉴名单 · <a href="https://github.com/khangdh0202/SillyTavern-DiceWeaver" target="_blank" rel="noopener noreferrer">DiceWeaver</a>、<a href="https://github.com/brucestarkallen/SillyTavern-Arbiter-Fight-and-Battle" target="_blank" rel="noopener noreferrer">SillyTavern Arbiter</a></small>
-            <small class="fd-signature"><span>v2.5.0</span> winmiu</small>
+            <small class="fd-signature"><span>v2.6.0</span> winmiu</small>
           </footer>
         </div>
       </details>`;
