@@ -22,18 +22,20 @@ function bindDrag(button, open) {
         const rect = button.getBoundingClientRect();
         start = { id:event.pointerId, x:event.clientX, y:event.clientY, left:rect.left, top:rect.top };
         moved = false;
-        button.setPointerCapture(event.pointerId);
+        try { button.setPointerCapture?.(event.pointerId); } catch { /* Touch clicks still work without capture. */ }
     });
     button.addEventListener('pointermove', event => {
         if (start?.id !== event.pointerId) return;
         const dx = event.clientX - start.x, dy = event.clientY - start.y;
-        if (!moved && Math.hypot(dx, dy) < 6) return;
+        if (!moved && Math.hypot(dx, dy) < (event.pointerType === 'touch' ? 12 : 6)) return;
         moved = true;
         button.style.left = 'clamp(4px, ' + ((start.left + dx) / innerWidth * 100) + 'vw, calc(100% - var(--fd-size) - 4px))';
         button.style.top = 'clamp(4px, ' + ((start.top + dy) / innerHeight * 100) + 'vh, calc(100% - var(--fd-size) - 4px))';
         button.style.right = button.style.bottom = 'auto';
     });
     button.addEventListener('lostpointercapture', () => { start = null; });
+    button.addEventListener('pointerup', () => { start = null; });
+    button.addEventListener('pointercancel', () => { start = null; moved = false; });
     button.addEventListener('click', event => {
         if (!moved || event.detail === 0) open();
         moved = false;
@@ -54,6 +56,7 @@ export function createFloatingEntry(panel, refresh) {
     icon.src = new URL('./miku-dice.png', import.meta.url).href;
     icon.alt = '';
     icon.draggable = false;
+    icon.addEventListener('error', () => { button.textContent = '🎲'; button.classList.add('fd-icon-fallback'); });
     button.append(icon);
 
     const dialog = document.createElement('dialog');
@@ -64,34 +67,56 @@ export function createFloatingEntry(panel, refresh) {
     const shell = panel.querySelector('.fd-shell');
     let wasExpanded = false;
     function dock() {
-        if (dialog.open) return;
+        if (dialog.hasAttribute('open')) return;
         const host = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings') || dialog;
         if (panel.parentElement !== host) host.append(panel);
     }
     function open() {
-        if (dialog.open) return;
+        if (dialog.hasAttribute('open')) return;
+        mount();
         wasExpanded = shell.open;
         dialog.append(panel);
         shell.open = true;
-        dialog.showModal();
+        try { dialog.showModal(); }
+        catch {
+            dialog.classList.add('fd-window-fallback');
+            dialog.setAttribute('role','dialog');
+            dialog.setAttribute('open','');
+        }
         closeButton.focus();
         refresh();
     }
-    closeButton.addEventListener('click', () => dialog.close());
+    function close() {
+        if (!dialog.hasAttribute('open')) return;
+        if (dialog.classList.contains('fd-window-fallback')) dialog.removeAttribute('open');
+        else dialog.close();
+    }
+    closeButton.addEventListener('click', close);
+    dialog.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && dialog.classList.contains('fd-window-fallback')) close();
+    });
     // Native close events can wait for a painting opportunity in a background tab.
     // Observe the actual modal state so the inline panel returns even before paint.
     new MutationObserver(() => {
-        if (!dialog.open) {
+        if (!dialog.hasAttribute('open')) {
+            dialog.classList.remove('fd-window-fallback');
             shell.open = wasExpanded;
             dock();
         }
     }).observe(dialog, {attributes:true, attributeFilter:['open']});
     bindDrag(button, open);
-    document.body.append(dialog, button);
+    function mount() {
+        const container = document.fullscreenElement || document.body;
+        if (dialog.parentElement !== container) container.append(dialog);
+        if (button.parentElement !== container) container.append(button);
+    }
+    mount();
+    document.addEventListener('fullscreenchange', mount);
     dock();
     // A theme can add or replace the settings column after the extension loaded.
     new MutationObserver(() => {
-        if (!dialog.open && (!panel.isConnected || panel.parentElement === dialog)) dock();
+        if (!button.isConnected || !dialog.isConnected) mount();
+        if (!dialog.hasAttribute('open') && (!panel.isConnected || panel.parentElement === dialog)) dock();
     }).observe(document.body, {childList:true, subtree:true});
-    return { button, dialog, open };
+    return { button, open, close };
 }

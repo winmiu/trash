@@ -812,7 +812,7 @@ function buildUI() {
           </details>
           <footer class="fd-foot">
             <small>借鉴名单 · <a href="https://github.com/khangdh0202/SillyTavern-DiceWeaver" target="_blank" rel="noopener noreferrer">DiceWeaver</a>、<a href="https://github.com/brucestarkallen/SillyTavern-Arbiter-Fight-and-Battle" target="_blank" rel="noopener noreferrer">SillyTavern Arbiter</a></small>
-            <small class="fd-signature"><span>v2.6.1</span> winmiu</small>
+            <small class="fd-signature"><span>v2.6.2</span> winmiu</small>
           </footer>
         </div>
       </details>`;
@@ -825,6 +825,9 @@ function buildUI() {
         persist();
     });
     root.querySelector('#fd-show-launcher').addEventListener('change', e => {
+        if (e.target.checked && entry) {
+            for (const side of ['left','right','top','bottom']) entry.button.style.removeProperty(side);
+        }
         saveLauncherVisible(initSettings(), e.target.checked);
         persist();
         updateScope();
@@ -923,7 +926,7 @@ export function onActivate() {
 export function onEnable() { extensionActive = true; onActivate(); init(); }
 export function onDisable() {
     extensionActive = false;
-    if (entry?.dialog.open) entry.dialog.close();
+    entry?.close();
     judgeJob?.abort(); finishPending(); clearInjection(); updateScope();
 }
 
