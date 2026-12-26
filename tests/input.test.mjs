@@ -249,6 +249,7 @@ test('a failed custom judge stops narration; retry keeps the floor and only send
         assert.deepEqual(ctx.extensionPrompts,{});
         assert.equal(stories,0);
         assert.match(cfg.runLogs[key][0].title,/独立裁判 · 独立 API/);
+        assert.ok(cfg.runLogs[key][0].title.endsWith('v'+manifest.version));
         assert.match(JSON.stringify(cfg.runLogs[key][0].steps),/鉴权失败/);
         const result=await generate('regenerate');
         assert.match(result,/本楼裁定.*修表工具齐全/);

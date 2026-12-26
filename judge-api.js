@@ -1,4 +1,5 @@
-export class JudgeConfigError extends Error {}
+import {JudgeConfigError,structuredJudge} from './judge-format.js';
+export {JudgeConfigError};
 export const JUDGE_TOKEN_LIMIT = 1024;
 
 // Keep a single retry allowance in memory. It never starts a request or
@@ -21,7 +22,7 @@ export function judgeBudget(turn, route, tokens, deepSeek = false) {
 
 // Recent SillyTavern DeepSeek relays forward reasoning_effort only when
 // include_reasoning is set. Older relays still forward max_tokens.
-function briefDeepSeek(model) {
+export function briefDeepSeek(model) {
     return /^deepseek-(?:flash|v4-(?:pro|flash))$/i.test(model);
 }
 function briefOptions() {
@@ -95,7 +96,7 @@ export function customKey(ctx, address, value) {
     return record?.address === address ? record.value : '';
 }
 
-export async function customJudge(ctx, settings, messages, signal, maxTokens = JUDGE_TOKEN_LIMIT, turn) {
+export async function customJudge(ctx, settings, messages, signal, maxTokens = JUDGE_TOKEN_LIMIT, turn, format) {
     const address = normalizeAddress(settings.judgeAddress);
     const model = String(settings.judgeModel ?? '').trim();
     if (!model) throw new JudgeConfigError('请填写独立 API 的模型名');
@@ -108,7 +109,7 @@ export async function customJudge(ctx, settings, messages, signal, maxTokens = J
         method:'POST', headers:ctx.getRequestHeaders(), signal, redirect:'error',
         body:JSON.stringify({chat_completion_source:native?'deepseek':'openai', reverse_proxy:address,
             proxy_password:customKey(ctx,address), model, messages, stream:false, [tokenField]:budget.limit,
-            ...(native ? briefOptions() : {})}),
+            ...(native ? briefOptions() : {}), ...(native && turn ? structuredJudge(messages,turn,format) : {})}),
     });
     if (!response.ok) throw new JudgeConfigError('独立 API 返回 HTTP ' + response.status);
     let data;
@@ -119,7 +120,7 @@ export async function customJudge(ctx, settings, messages, signal, maxTokens = J
     return judgeText(choice?.message?.content ?? choice?.text);
 }
 
-export async function mainJudge(ctx, messages, signal, maxTokens = JUDGE_TOKEN_LIMIT, turn) {
+export async function mainJudge(ctx, messages, signal, maxTokens = JUDGE_TOKEN_LIMIT, turn, format) {
     if (ctx.mainApi === 'openai') {
         // Use the host's current model, provider, credentials and transformations, with our own cancellation signal.
         const {sendOpenAIRequest} = await import(new URL('scripts/openai.js', document.baseURI).href);
@@ -141,7 +142,10 @@ export async function mainJudge(ctx, messages, signal, maxTokens = JUDGE_TOKEN_L
             if (!Number.isSafeInteger(base) || base < 1) return;
             budget = judgeBudget(turn,['main',source,address,data.model],base,official);
             data[key] = budget.limit;
-            if (official && source === 'deepseek' && briefDeepSeek(data.model)) Object.assign(data,briefOptions());
+            if (official && source === 'deepseek' && briefDeepSeek(data.model)) {
+                Object.assign(data,briefOptions());
+                if (turn && !data.json_schema) Object.assign(data,structuredJudge(data.messages,turn,format));
+            }
         }
         if (event) ctx.eventSource.on(event,limit);
         try {

@@ -9,6 +9,7 @@ import { customKey, normalizeAddress, JudgeConfigError } from './judge-api.js';
 import { saveAudit, stringHash } from './reply-audit.js';
 import { createFloatingEntry, launcherVisible, saveLauncherVisible } from './floating-entry.js';
 
+const diceVersion = '2.6.4';
 const MODULE_KEY = 'fair_dice_winmiu_v1';
 const PROMPT_KEY = 'fair_dice_winmiu_injection_v1';
 const FLOOR_FIELD = 'fairDiceFloorV2';
@@ -428,7 +429,7 @@ globalThis.FairDiceIndependentInterceptor = async function (requestChat, _contex
     const ctx = context(), cfg = initSettings(), key = chatKey();
     const startingBackgroundRuns = backgroundRuns;
     const mode = modeLabel(cfg);
-    const log = beginRun(cfg, key, generationNames[type] + ' · ' + mode, () => { persist(); renderRunLog(); });
+    const log = beginRun(cfg, key, generationNames[type] + ' · ' + mode + ' · v' + diceVersion, () => { persist(); renderRunLog(); });
     try {
         if (typeof ctx.setExtensionPrompt !== 'function') {
             log('未注入：当前酒馆没有提供提示词接口。', 'error');
@@ -812,7 +813,7 @@ function buildUI() {
           </details>
           <footer class="fd-foot">
             <small>借鉴名单 · <a href="https://github.com/khangdh0202/SillyTavern-DiceWeaver" target="_blank" rel="noopener noreferrer">DiceWeaver</a>、<a href="https://github.com/brucestarkallen/SillyTavern-Arbiter-Fight-and-Battle" target="_blank" rel="noopener noreferrer">SillyTavern Arbiter</a></small>
-            <small class="fd-signature"><span>v2.6.3</span> winmiu</small>
+            <small class="fd-signature"><span>v${diceVersion}</span> winmiu</small>
           </footer>
         </div>
       </details>`;
