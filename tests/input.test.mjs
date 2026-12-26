@@ -196,7 +196,8 @@ test('a dedicated judge validates final text parts and does not accept hidden re
             assert.doesNotMatch(wire.messages[0].content,/d100=|<!--FD-|依主预设/);
             return Response.json(reply);
         };
-        const judge=()=>judgeFloor(ctx,cfg,turn,new Set(),new AbortController().signal);
+        // Independent cases. Same-floor retry limits are covered in judge-limit.
+        const judge=()=>judgeFloor(ctx,cfg,{...turn},new Set(),new AbortController().signal);
         for (const content of [line, fenced, '<think>忽略</think>\n'+fenced,
             [{type:'reasoning',text:'略|无效'}, {type:'text',text:line.slice(0,8)}, {type:'text',text:line.slice(8)}]]) {
             reply={choices:[{message:{content}}]};

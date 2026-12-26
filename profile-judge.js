@@ -1,5 +1,5 @@
 import { inspectVerdict, judgePrompt } from './story-turn.js';
-import { customJudge, mainJudge, judgeText, JudgeConfigError, JUDGE_TOKEN_LIMIT } from './judge-api.js';
+import { customJudge, mainJudge, judgeText, JudgeConfigError, JUDGE_TOKEN_LIMIT, judgeBudget, officialDeepSeek, checkCompletion } from './judge-api.js';
 import { floorDice } from './scene-check.js';
 
 export function supportedProfiles(ctx) {
@@ -7,7 +7,7 @@ export function supportedProfiles(ctx) {
     catch { return []; }
 }
 
-async function profileRequest(ctx, profileId, messages, signal, maxTokens) {
+async function profileRequest(ctx, profileId, messages, signal, maxTokens, turn) {
     const profile = supportedProfiles(ctx).find(p => p.id === profileId);
     if (!profile) throw Error('所选酒馆连接不可用');
     // Older hosts use the active Custom credential, even for a different profile URL.
@@ -16,7 +16,16 @@ async function profileRequest(ctx, profileId, messages, signal, maxTokens) {
     if (provider === 'custom' && (!endpoint(profile['api-url']) || endpoint(profile['api-url']) !== endpoint(ctx.chatCompletionSettings?.custom_url))) {
         throw Error('此自定义地址与酒馆当前自定义地址不同；请使用自带凭据的 OpenAI 反向代理连接');
     }
-    return ctx.ConnectionManagerRequestService.sendRequest(profileId, messages, maxTokens, {signal, stream:false, includePreset:false, extractData:true});
+    const address = profile['api-url'] || profile.reverse_proxy;
+    const official = address ? officialDeepSeek(address) : provider === 'deepseek';
+    const budget = judgeBudget(turn,['profile',profileId,provider,address,profile.model],maxTokens,official);
+    // Preserve the finish reason when using DeepSeek. Other connections
+    // retain their provider-specific message extraction.
+    const result = await ctx.ConnectionManagerRequestService.sendRequest(profileId, messages, budget.limit,
+        {signal, stream:false, includePreset:false, extractData:!official});
+    checkCompletion(result,budget);
+    const first = result?.choices?.[0];
+    return first ? judgeText(first.message?.content ?? first.text) : result;
 }
 
 function excerpt(value, limit) {
@@ -40,9 +49,9 @@ export async function judgeFloor(ctx, cfg, turn, omittedNotes, signal, log) {
     const messages = [{role:'system', content:judgePrompt(turn, omittedNotes)}, {role:'user', content:[...card, ...history].join('\n')}];
     const maxTokens = Math.max(JUDGE_TOKEN_LIMIT, 256 + 64 * floorDice(turn).length);
     let result;
-    if (cfg.judgeRoute === 'main') result = await mainJudge(ctx,messages,signal,maxTokens);
-    else if (cfg.judgeRoute === 'custom') result = await customJudge(ctx,cfg,messages,signal,maxTokens);
-    else if (cfg.judgeRoute === 'profile') result = await profileRequest(ctx,cfg.judgeProfileId,messages,signal,maxTokens);
+    if (cfg.judgeRoute === 'main') result = await mainJudge(ctx,messages,signal,maxTokens,turn);
+    else if (cfg.judgeRoute === 'custom') result = await customJudge(ctx,cfg,messages,signal,maxTokens,turn);
+    else if (cfg.judgeRoute === 'profile') result = await profileRequest(ctx,cfg.judgeProfileId,messages,signal,maxTokens,turn);
     else throw Error('所选酒馆连接不可用');
     let record = judgeText(typeof result === 'string' ? result : result?.content).trim();
     record = record.replace(/^(?:<think\b[^>]*>[\s\S]*?<\/think>\s*)+/i, '').trim();
